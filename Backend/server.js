@@ -200,6 +200,14 @@ app.post("/api/menu", requireAdmin, async (req, res) => {
             image = "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=500&auto=format&fit=crop"
         } = req.body;
 
+        const parsedPrice = Number(price);
+        if (!name || !String(name).trim() || !category || !String(category).trim()) {
+          return res.status(400).json({ message: "Name and category are required" });
+        }
+        if (isNaN(parsedPrice) || parsedPrice <= 0) {
+          return res.status(400).json({ message: "Price must be a number greater than 0" });
+        }
+
         const vegVal = Boolean(is_vegetarian ?? isVegetarian);
         const gfVal = Boolean(is_gluten_free ?? isGlutenFree);
 
@@ -209,9 +217,9 @@ app.post("/api/menu", requireAdmin, async (req, res) => {
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         `;
         const [result] = await pool.execute(sql, [
-            name,
-            category,
-            parseFloat(price),
+            name.trim(),
+            category.trim(),
+            parsedPrice,
             description,
             ingredients,
             vegVal,
@@ -228,102 +236,79 @@ app.post("/api/menu", requireAdmin, async (req, res) => {
     }
 });
 
-// POST a new reservation (ReservationForm -> handleSubmit)
-app.post("/api/reservations", async (req, res) => {
-    try {
-        const {
-            name,
-            email,
-            date,
-            reservation_date,
-            time,
-            reservation_time,
-            guests,
-            eventType,
-            event_type
-        } = req.body;
-
-        const finalDate = reservation_date ?? date;
-        const finalTime = reservation_time ?? time;
-        const finalEventType = event_type ?? eventType ?? "Standard Table";
-
-        const sql = `
-            INSERT INTO reservations
-                (name, email, reservation_date, reservation_time, guests, event_type, status)
-            VALUES (?, ?, ?, ?, ?, ?, 'Pending')
-        `;
-        const [result] = await pool.execute(sql, [
-            name,
-            email,
-            finalDate,
-            finalTime,
-            parseInt(guests, 10),
-            finalEventType
-        ]);
-
-        res.status(201).json({
-            message: "Reservation created successfully",
-            reservationId: result.insertId,
-            status: "Pending"
-        });
-    } catch (error) {
-        res.status(500).json({ message: "Failed to create reservation", error: error.message });
-    }
-});
-
 // POST a new order + its line items (App.jsx -> placeOrder)
-app.post("/api/orders", async (req, res) => {
-    const connection = await pool.getConnection();
-    try {
-        const { order_code, items = [], total, type, fulfillment_type } = req.body;
-        const fulfillment = fulfillment_type ?? type ?? "Delivery";
-        const code = order_code || `#ORD-${Date.now().toString().slice(-4)}`;
+app.post("/api/orders", requireAuth, async (req, res) => {
+  const connection = await pool.getConnection();
+  try {
+    const { order_code, items = [], fulfillment_type = "Delivery" } = req.body;
+    const code = (order_code || `#ORD-${Date.now().toString().slice(-4)}`).trim();
+    const fulfillment = String(fulfillment_type).trim();
 
-        if (!Array.isArray(items) || items.length === 0) {
-            return res.status(400).json({ message: "Order must contain at least one item" });
-        }
-
-        await connection.beginTransaction();
-
-        const orderSql = `
-            INSERT INTO orders (order_code, total, fulfillment_type, status)
-            VALUES (?, ?, ?, 'Preparing')
-        `;
-        const [orderResult] = await connection.execute(orderSql, [
-            code,
-            parseFloat(total),
-            fulfillment
-        ]);
-
-        const orderId = orderResult.insertId;
-        const itemSql = `
-            INSERT INTO order_items (order_id, menu_item_id, quantity, unit_price)
-            VALUES (?, ?, ?, ?)
-        `;
-
-        for (const item of items) {
-            await connection.execute(itemSql, [
-                orderId,
-                item.id,
-                item.quantity,
-                parseFloat(item.price)
-            ]);
-        }
-
-        await connection.commit();
-
-        res.status(201).json({
-            message: "Order placed successfully",
-            orderId,
-            order_code: code,
-            status: "Preparing"
-        });
-    } catch (error) {
-        await connection.rollback();
-        res.status(500).json({ message: "Failed to place order", error: error.message });
-    } finally {
-        connection.release();
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ message: "Order must contain at least one item" });
     }
+
+    let calculatedTotal = 0;
+    const verifiedItems = [];
+
+    for (const item of items) {
+      const menuItemId = Number(item.menu_item_id);
+      const qty = parseInt(item.quantity, 10);
+
+      if (!menuItemId || isNaN(qty) || qty < 1) {
+        return res.status(400).json({ message: "Each item requires a valid menu_item_id and quantity >= 1" });
+      }
+
+      const [menuRows] = await connection.execute(
+        "SELECT id, price FROM menu_items WHERE id = ?",
+        [menuItemId]
+      );
+      if (!menuRows[0]) {
+        return res.status(400).json({ message: `Menu item ${menuItemId} does not exist` });
+      }
+
+      const unitPrice = Number(menuRows[0].price);
+      calculatedTotal += unitPrice * qty;
+      verifiedItems.push({ menuItemId, qty, unitPrice });
+    }
+
+    await connection.beginTransaction();
+
+    const [orderResult] = await connection.execute(
+      `INSERT INTO orders (user_id, order_code, total, fulfillment_type, status)
+       VALUES (?, ?, ?, ?, 'Preparing')`,
+      [
+        req.session.user.userId,
+        code,
+        Number(calculatedTotal.toFixed(2)),
+        fulfillment
+      ]
+    );
+
+    const orderId = orderResult.insertId;
+    for (const vItem of verifiedItems) {
+      await connection.execute(
+        `INSERT INTO order_items (order_id, menu_item_id, quantity, unit_price)
+         VALUES (?, ?, ?, ?)`,
+        [orderId, vItem.menuItemId, vItem.qty, vItem.unitPrice]
+      );
+    }
+
+    await connection.commit();
+
+    res.status(201).json({
+      message: "Order placed successfully",
+      orderId,
+      order_code: code,
+      total: Number(calculatedTotal.toFixed(2)),
+      status: "Preparing"
+    });
+  } catch (error) {
+    await connection.rollback();
+    res.status(500).json({ message: "Failed to place order", error: error.message });
+  } finally {
+    connection.release();
+  }
 });
 
 // GET all users (Admin only)
@@ -500,28 +485,56 @@ app.get("/api/menu", async (req, res) => {
     }
 });
 
-// GET all reservations (AdminDashboard)
-app.get("/api/reservations", requireAuth, requireAdmin, async (req, res) => {
-    try {
-        const [rows] = await pool.execute(
-            "SELECT * FROM reservations ORDER BY created_at DESC"
-        );
-        res.json(rows);
-    } catch (error) {
-        res.status(500).json({ message: "Failed to fetch reservations", error: error.message });
+
+// GET single order with line items (Owner or Admin only)
+app.get("/api/orders/:id", requireAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const [orderRows] = await pool.execute("SELECT * FROM orders WHERE id = ?", [id]);
+    const order = orderRows[0];
+
+    if (!order) {
+      return res.status(404).json({ message: "Order not found" });
     }
+
+    const isAdmin = req.session.user.role === "admin";
+    const isOwner = Number(order.user_id) === Number(req.session.user.userId);
+    if (!isAdmin && !isOwner) {
+      return res.status(403).json({ message: "Access denied" });
+    }
+
+    const [items] = await pool.execute(
+      `SELECT oi.id, oi.menu_item_id, m.name, oi.quantity, oi.unit_price
+       FROM order_items oi
+       JOIN menu_items m ON oi.menu_item_id = m.id
+       WHERE oi.order_id = ?`,
+      [id]
+    );
+
+    res.json({ ...order, items });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to fetch order details", error: error.message });
+  }
 });
 
 // GET all orders (AdminDashboard)
-app.get("/api/orders", requireAuth, requireAdmin, async (req, res) => {
-    try {
-        const [rows] = await pool.execute(
-            "SELECT * FROM orders ORDER BY created_at DESC"
-        );
-        res.json(rows);
-    } catch (error) {
-        res.status(500).json({ message: "Failed to fetch orders", error: error.message });
+app.get("/api/orders", requireAuth, async (req, res) => {
+  try {
+    if (req.session.user.role === "admin") {
+      const [rows] = await pool.execute(
+        "SELECT * FROM orders ORDER BY created_at DESC"
+      );
+      return res.json(rows);
     }
+
+    const [rows] = await pool.execute(
+      "SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC",
+      [req.session.user.userId]
+    );
+    res.json(rows);
+  } catch (error) {
+    res.status(500).json({ message: "Failed to fetch orders", error: error.message });
+  }
 });
 
 // GET AI knowledge base entries (AIChat)
@@ -553,6 +566,14 @@ app.put("/api/menu/:id", requireAdmin, async (req, res) => {
             image
         } = req.body;
 
+        const parsedPrice = Number(price);
+        if (!name || !String(name).trim() || !category || !String(category).trim()) {
+          return res.status(400).json({ message: "Name and category are required" });
+        }
+        if (isNaN(parsedPrice) || parsedPrice <= 0) {
+          return res.status(400).json({ message: "Price must be a number greater than 0" });
+        }
+
         const vegVal = Boolean(is_vegetarian ?? isVegetarian);
         const gfVal = Boolean(is_gluten_free ?? isGlutenFree);
 
@@ -563,9 +584,9 @@ app.put("/api/menu/:id", requireAdmin, async (req, res) => {
             WHERE id = ?
         `;
         const [result] = await pool.execute(sql, [
-            name,
-            category,
-            parseFloat(price),
+            name.trim(),
+            category.trim(),
+            parsedPrice,
             description,
             ingredients,
             vegVal,
@@ -584,42 +605,89 @@ app.put("/api/menu/:id", requireAdmin, async (req, res) => {
     }
 });
 
-// PUT update reservation status (Approve / Cancel)
-app.put("/api/reservations/:id", requireAdmin, async (req, res) => {
-    try {
-        const { id } = req.params;
-        const { status } = req.body;
-
-        const sql = "UPDATE reservations SET status = ? WHERE id = ?";
-        const [result] = await pool.execute(sql, [status, id]);
-
-        if (result.affectedRows === 0) {
-            return res.status(404).json({ message: "Reservation not found" });
-        }
-
-        res.json({ message: "Reservation updated successfully", status });
-    } catch (error) {
-        res.status(500).json({ message: "Failed to update reservation", error: error.message });
-    }
-});
-
 // PUT update order status (Preparing / Ready / Delivered)
-app.put("/api/orders/:id", requireAdmin, async (req, res) => {
-    try {
-        const { id } = req.params;
-        const { status } = req.body;
+app.put("/api/orders/:id", requireAuth, async (req, res) => {
+  const connection = await pool.getConnection();
+  try {
+    const { id } = req.params;
+    const [orderRows] = await connection.execute("SELECT * FROM orders WHERE id = ?", [id]);
+    const existing = orderRows[0];
 
-        const sql = "UPDATE orders SET status = ? WHERE id = ?";
-        const [result] = await pool.execute(sql, [status, id]);
+    if (!existing) {
+      return res.status(404).json({ message: "Order not found" });
+    }
 
-        if (result.affectedRows === 0) {
-            return res.status(404).json({ message: "Order not found" });
+    const isAdmin = req.session.user.role === "admin";
+    const isOwner = Number(existing.user_id) === Number(req.session.user.userId);
+    if (!isAdmin && !isOwner) {
+      return res.status(403).json({ message: "Access denied" });
+    }
+
+    if (!isAdmin && req.body.status && !Array.isArray(req.body.items)) {
+      return res.status(403).json({ message: "Only administrators can update order status" });
+    }
+
+    await connection.beginTransaction();
+
+    const nextStatus = isAdmin && req.body.status ? req.body.status : existing.status;
+    let nextTotal = Number(existing.total);
+
+    if (Array.isArray(req.body.items)) {
+      if (req.body.items.length === 0) {
+        await connection.rollback();
+        return res.status(400).json({ message: "Order must keep at least one item" });
+      }
+
+      let recalculated = 0;
+      const newItems = [];
+
+      for (const item of req.body.items) {
+        const menuItemId = Number(item.menu_item_id);
+        const qty = parseInt(item.quantity, 10);
+
+        if (!menuItemId || isNaN(qty) || qty < 1) {
+          await connection.rollback();
+          return res.status(400).json({ message: "Invalid menu_item_id or quantity" });
         }
 
-        res.json({ message: "Order updated successfully", status });
-    } catch (error) {
-        res.status(500).json({ message: "Failed to update order", error: error.message });
+        const [menuRows] = await connection.execute(
+          "SELECT id, price FROM menu_items WHERE id = ?",
+          [menuItemId]
+        );
+        if (!menuRows[0]) {
+          await connection.rollback();
+          return res.status(400).json({ message: `Menu item ${menuItemId} does not exist` });
+        }
+
+        const unitPrice = Number(menuRows[0].price);
+        recalculated += unitPrice * qty;
+        newItems.push({ menuItemId, qty, unitPrice });
+      }
+
+      await connection.execute("DELETE FROM order_items WHERE order_id = ?", [id]);
+      for (const nItem of newItems) {
+        await connection.execute(
+          "INSERT INTO order_items (order_id, menu_item_id, quantity, unit_price) VALUES (?, ?, ?, ?)",
+          [id, nItem.menuItemId, nItem.qty, nItem.unitPrice]
+        );
+      }
+
+      nextTotal = Number(recalculated.toFixed(2));
     }
+
+    await connection.execute(
+      "UPDATE orders SET status = ?, total = ? WHERE id = ?",
+      [nextStatus, nextTotal, id]
+    );
+
+    await connection.commit();
+    res.json({ message: "Order updated successfully", status: nextStatus, total: nextTotal });
+  } catch (error) {
+    await connection.rollback();
+    res.status(500).json({ message: "Failed to update order", error: error.message });
+  } finally {
+    connection.release();
+  }
 });
 
 // DELETE a menu item (AdminDashboard -> handleDeleteItem)
@@ -639,38 +707,26 @@ app.delete("/api/menu/:id", requireAdmin, async (req, res) => {
     }
 });
 
-// DELETE a reservation
-app.delete("/api/reservations/:id", requireAdmin, async (req, res) => {
-    try {
-        const { id } = req.params;
-        const sql = "DELETE FROM reservations WHERE id = ?";
-        const [result] = await pool.execute(sql, [id]);
-
-        if (result.affectedRows === 0) {
-            return res.status(404).json({ message: "Reservation not found" });
-        }
-
-        res.json({ message: "Reservation deleted successfully" });
-    } catch (error) {
-        res.status(500).json({ message: "Failed to delete reservation", error: error.message });
-    }
-});
-
 // DELETE an order (order_items delete automatically via ON DELETE CASCADE)
-app.delete("/api/orders/:id", requireAdmin, async (req, res) => {
-    try {
-        const { id } = req.params;
-        const sql = "DELETE FROM orders WHERE id = ?";
-        const [result] = await pool.execute(sql, [id]);
-
-        if (result.affectedRows === 0) {
-            return res.status(404).json({ message: "Order not found" });
-        }
-
-        res.json({ message: "Order deleted successfully" });
-    } catch (error) {
-        res.status(500).json({ message: "Failed to delete order", error: error.message });
+app.delete("/api/orders/:id", requireAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const [rows] = await pool.execute("SELECT user_id FROM orders WHERE id = ?", [id]);
+    if (!rows[0]) {
+      return res.status(404).json({ message: "Order not found" });
     }
+
+    const isAdmin = req.session.user.role === "admin";
+    const isOwner = Number(rows[0].user_id) === Number(req.session.user.userId);
+    if (!isAdmin && !isOwner) {
+      return res.status(403).json({ message: "Access denied" });
+    }
+
+    await pool.execute("DELETE FROM orders WHERE id = ?", [id]);
+    res.json({ message: "Order deleted successfully" });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to delete order", error: error.message });
+  }
 });
 
 // GET events (Admin sees all; signed-in customer sees only their own)
@@ -1019,6 +1075,75 @@ app.delete("/api/reservations/:id", requireAuth, async (req, res) => {
   }
 });
 
+app.get("/api/admin/dashboard", requireAuth, requireAdmin, async (req, res) => {
+  try {
+    const [[userStats]] = await pool.execute(
+      `SELECT
+         COUNT(*) AS totalUsers,
+         SUM(CASE WHEN role = 'admin' THEN 1 ELSE 0 END) AS adminCount,
+         SUM(CASE WHEN role = 'customer' THEN 1 ELSE 0 END) AS customerCount
+       FROM users`
+    );
+
+    const [[menuStats]] = await pool.execute(
+      "SELECT COUNT(*) AS totalMenuItems FROM menu_items"
+    );
+
+    const [[orderStats]] = await pool.execute(
+      `SELECT
+         COUNT(*) AS totalOrders,
+         COALESCE(SUM(total), 0) AS totalRevenue,
+         SUM(CASE WHEN status = 'Preparing' THEN 1 ELSE 0 END) AS preparingOrders
+       FROM orders`
+    );
+
+    const [[reservationStats]] = await pool.execute(
+      `SELECT
+         COUNT(*) AS totalReservations,
+         SUM(CASE WHEN status = 'Pending' THEN 1 ELSE 0 END) AS pendingReservations
+       FROM reservations`
+    );
+
+    const [[eventStats]] = await pool.execute(
+      `SELECT
+         COUNT(*) AS totalEvents,
+         SUM(CASE WHEN status = 'Pending' THEN 1 ELSE 0 END) AS pendingEvents
+       FROM events`
+    );
+
+    const [recentOrders] = await pool.execute(
+      "SELECT id, order_code, total, fulfillment_type, status, created_at FROM orders ORDER BY created_at DESC LIMIT 5"
+    );
+
+    const [recentReservations] = await pool.execute(
+      "SELECT id, name, reservation_date, reservation_time, guests, event_type, status FROM reservations ORDER BY id DESC LIMIT 5"
+    );
+
+    res.json({
+      counts: {
+        users: Number(userStats.totalUsers || 0),
+        admins: Number(userStats.adminCount || 0),
+        customers: Number(userStats.customerCount || 0),
+        menuItems: Number(menuStats.totalMenuItems || 0),
+        orders: Number(orderStats.totalOrders || 0),
+        reservations: Number(reservationStats.totalReservations || 0),
+        events: Number(eventStats.totalEvents || 0)
+      },
+      summary: {
+        totalRevenue: Number(Number(orderStats.totalRevenue || 0).toFixed(2)),
+        preparingOrders: Number(orderStats.preparingOrders || 0),
+        pendingReservations: Number(reservationStats.pendingReservations || 0),
+        pendingEvents: Number(eventStats.pendingEvents || 0)
+      },
+      recent: {
+        orders: recentOrders,
+        reservations: recentReservations
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ message: "Failed to load admin dashboard data", error: error.message });
+  }
+});
 
 // Handle incorrect URLs
 app.use((req, res) => {
